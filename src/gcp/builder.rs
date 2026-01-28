@@ -118,6 +118,8 @@ pub struct GoogleCloudStorageBuilder {
     signing_credentials: Option<GcpSigningCredentialProvider>,
     /// The [`HttpConnector`] to use
     http_connector: Option<Arc<dyn HttpConnector>>,
+    /// User project for requester pays buckets
+    user_project: Option<String>,
 }
 
 /// Configuration keys for [`GoogleCloudStorageBuilder`]
@@ -186,6 +188,15 @@ pub enum GoogleConfigKey {
     /// - `skip_signature`
     SkipSignature,
 
+    /// User project for requester pays buckets
+    ///
+    /// See [`GoogleCloudStorageBuilder::with_user_project`] for details.
+    ///
+    /// Supported keys:
+    /// - `google_user_project`
+    /// - `user_project`
+    UserProject,
+
     /// Client options
     Client(ClientConfigKey),
 }
@@ -199,6 +210,7 @@ impl AsRef<str> for GoogleConfigKey {
             Self::BaseUrl => "google_base_url",
             Self::ApplicationCredentials => "google_application_credentials",
             Self::SkipSignature => "google_skip_signature",
+            Self::UserProject => "google_user_project",
             Self::Client(key) => key.as_ref(),
         }
     }
@@ -220,6 +232,7 @@ impl FromStr for GoogleConfigKey {
                 Ok(Self::ApplicationCredentials)
             }
             "google_skip_signature" | "skip_signature" => Ok(Self::SkipSignature),
+            "google_user_project" | "user_project" => Ok(Self::UserProject),
             _ => match s.strip_prefix("google_").unwrap_or(s).parse() {
                 Ok(key) => Ok(Self::Client(key)),
                 Err(_) => Err(Error::UnknownConfigurationKey { key: s.into() }.into()),
@@ -243,6 +256,7 @@ impl Default for GoogleCloudStorageBuilder {
             skip_signature: Default::default(),
             signing_credentials: None,
             http_connector: None,
+            user_project: None,
         }
     }
 }
@@ -323,6 +337,7 @@ impl GoogleCloudStorageBuilder {
                 self.application_credentials_path = Some(value.into())
             }
             GoogleConfigKey::SkipSignature => self.skip_signature.parse(value),
+            GoogleConfigKey::UserProject => self.user_project = Some(value.into()),
             GoogleConfigKey::Client(key) => {
                 self.client_options = self.client_options.with_config(key, value)
             }
@@ -349,6 +364,7 @@ impl GoogleCloudStorageBuilder {
             GoogleConfigKey::BaseUrl => self.base_url.clone(),
             GoogleConfigKey::ApplicationCredentials => self.application_credentials_path.clone(),
             GoogleConfigKey::SkipSignature => Some(self.skip_signature.to_string()),
+            GoogleConfigKey::UserProject => self.user_project.clone(),
             GoogleConfigKey::Client(key) => self.client_options.get_config_value(key),
         }
     }
@@ -450,6 +466,18 @@ impl GoogleCloudStorageBuilder {
     /// This can be useful when interacting with public GCS buckets that deny authorized requests.
     pub fn with_skip_signature(mut self, skip_signature: bool) -> Self {
         self.skip_signature = skip_signature.into();
+        self
+    }
+
+    /// Set the billing project for requester pays buckets.
+    ///
+    /// When set, all requests will include the `x-goog-user-project` header with this
+    /// project ID. This is required for accessing [requester pays] buckets where the
+    /// requester (not the bucket owner) pays for data access and transfer costs.
+    ///
+    /// [requester pays]: https://cloud.google.com/storage/docs/requester-pays
+    pub fn with_user_project(mut self, user_project: impl Into<String>) -> Self {
+        self.user_project = Some(user_project.into());
         self
     }
 
@@ -629,6 +657,7 @@ impl GoogleCloudStorageBuilder {
             retry_config: self.retry_config,
             client_options: self.client_options,
             skip_signature: self.skip_signature.get()?,
+            user_project: self.user_project,
         };
 
         let http_client = http.connect(&config.client_options)?;
@@ -832,6 +861,34 @@ mod tests {
         } else {
             panic!("{key} not propagated as ClientConfigKey");
         }
+    }
+
+    #[test]
+    fn gcs_test_user_project_config() {
+        // Test parsing from string aliases
+        for alias in ["google_user_project", "user_project"] {
+            let key: GoogleConfigKey = alias.parse().unwrap();
+            assert_eq!(key, GoogleConfigKey::UserProject);
+        }
+
+        // Test with_user_project builder method
+        let builder = GoogleCloudStorageBuilder::new().with_user_project("my-billing-project");
+        assert_eq!(
+            builder.user_project.as_deref(),
+            Some("my-billing-project")
+        );
+
+        // Test with_config
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_config(GoogleConfigKey::UserProject, "another-project");
+        assert_eq!(builder.user_project.as_deref(), Some("another-project"));
+
+        // Test get_config_value
+        let builder = GoogleCloudStorageBuilder::new().with_user_project("test-project");
+        assert_eq!(
+            builder.get_config_value(&GoogleConfigKey::UserProject),
+            Some("test-project".to_string())
+        );
     }
 
     #[test]

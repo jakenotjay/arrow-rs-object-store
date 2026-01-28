@@ -281,7 +281,13 @@ impl Signer for GoogleCloudStorage {
         let authorizer = GCSAuthorizer::new(signing_credentials);
 
         authorizer
-            .sign(method, &mut url, expires_in, &self.client)
+            .sign(
+                method,
+                &mut url,
+                expires_in,
+                &self.client,
+                config.user_project.as_deref(),
+            )
             .await?;
 
         Ok(url)

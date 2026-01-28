@@ -54,6 +54,7 @@ const USER_DEFINED_METADATA_HEADER_PREFIX: &str = "x-goog-meta-";
 const STORAGE_CLASS: &str = "x-goog-storage-class";
 
 static VERSION_MATCH: HeaderName = HeaderName::from_static("x-goog-if-generation-match");
+static USER_PROJECT_HEADER: HeaderName = HeaderName::from_static("x-goog-user-project");
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -149,6 +150,8 @@ pub(crate) struct GoogleCloudStorageConfig {
     pub client_options: ClientOptions,
 
     pub skip_signature: bool,
+
+    pub user_project: Option<String>,
 }
 
 impl GoogleCloudStorageConfig {
@@ -233,9 +236,13 @@ impl Request<'_> {
 
     async fn send(self) -> Result<HttpResponse> {
         let credential = self.config.credentials.get_credential().await?;
-        let resp = self
-            .builder
-            .bearer_auth(&credential.bearer)
+        let mut builder = self.builder.bearer_auth(&credential.bearer);
+
+        if let Some(user_project) = &self.config.user_project {
+            builder = builder.header(&USER_PROJECT_HEADER, user_project);
+        }
+
+        let resp = builder
             .retryable(&self.config.retry_config)
             .idempotent(self.idempotent)
             .payload(self.payload)
@@ -301,6 +308,14 @@ impl GoogleCloudStorageClient {
 
     async fn get_credential(&self) -> Result<Option<Arc<GcpCredential>>> {
         self.config.get_credential().await
+    }
+
+    /// Adds x-goog-user-project header for requester pays buckets
+    fn with_user_project(&self, builder: HttpRequestBuilder) -> HttpRequestBuilder {
+        match &self.config.user_project {
+            Some(project) => builder.header(&USER_PROJECT_HEADER, project),
+            None => builder,
+        }
     }
 
     /// Create a signature from a string-to-sign using Google Cloud signBlob method.
@@ -485,9 +500,12 @@ impl GoogleCloudStorageClient {
         let credential = self.get_credential().await?;
         let url = self.object_url(path);
 
-        self.client
+        let builder = self
+            .client
             .request(Method::DELETE, &url)
-            .with_bearer_auth(credential.as_deref())
+            .with_bearer_auth(credential.as_deref());
+        let builder = self.with_user_project(builder);
+        builder
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CONTENT_LENGTH, "0")
             .query(&[("uploadId", multipart_id)])
@@ -529,10 +547,12 @@ impl GoogleCloudStorageClient {
             // https://github.com/tafia/quick-xml/issues/350
             .replace("&quot;", "\"");
 
-        let response = self
+        let builder = self
             .client
             .request(Method::POST, &url)
-            .with_bearer_auth(credential.as_deref())
+            .with_bearer_auth(credential.as_deref());
+        let builder = self.with_user_project(builder);
+        let response = builder
             .query(&[("uploadId", upload_id)])
             .body(data)
             .retryable(&self.config.retry_config)
@@ -587,6 +607,7 @@ impl GoogleCloudStorageClient {
             builder = builder.header(&VERSION_MATCH, 0);
         }
 
+        builder = self.with_user_project(builder);
         builder
             .with_bearer_auth(credential.as_deref())
             // Needed if reqwest is compiled with native-tls instead of rustls-tls
@@ -643,6 +664,7 @@ impl GetClient for GoogleCloudStorageClient {
             request = request.query(&[("generation", version)]);
         }
 
+        request = self.with_user_project(request);
         let response = request
             .with_bearer_auth(credential.as_deref())
             .with_get_options(options)
@@ -697,11 +719,13 @@ impl ListClient for Arc<GoogleCloudStorageClient> {
             query.push(("max-keys", max_keys_str.as_ref()))
         }
 
-        let response = self
+        let builder = self
             .client
             .request(Method::GET, url)
             .extensions(opts.extensions)
-            .query(&query)
+            .query(&query);
+        let builder = self.with_user_project(builder);
+        let response = builder
             .with_bearer_auth(credential.as_deref())
             .send_retry(&self.config.retry_config)
             .await

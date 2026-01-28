@@ -767,6 +767,7 @@ impl GCSAuthorizer {
         url: &mut Url,
         expires_in: Duration,
         client: &GoogleCloudStorageClient,
+        user_project: Option<&str>,
     ) -> crate::Result<()> {
         let email = &self.credential.email;
         let date = self.date.unwrap_or_else(Utc::now);
@@ -777,6 +778,11 @@ impl GCSAuthorizer {
         headers.insert("host", DEFAULT_GCS_SIGN_BLOB_HOST.parse().unwrap());
 
         let (_, signed_headers) = Self::canonicalize_headers(&headers);
+
+        // Add userProject query parameter before other signing params for requester pays buckets
+        if let Some(project) = user_project {
+            url.query_pairs_mut().append_pair("userProject", project);
+        }
 
         url.query_pairs_mut()
             .append_pair("X-Goog-Algorithm", "GOOG4-RSA-SHA256")
@@ -956,6 +962,40 @@ x-goog-meta-reviewer:jane,john"
         assert_eq!(
             GCSAuthorizer::canonicalize_query(&url),
             "max-keys=2&prefix=object".to_string()
+        );
+    }
+
+    #[test]
+    fn test_canonicalize_query_with_user_project() {
+        // Test that userProject query parameter is correctly included and sorted
+        // in the canonicalized query string used for signing.
+        // This is required for requester pays buckets.
+        let mut url = Url::parse("https://storage.googleapis.com/bucket/object").unwrap();
+
+        // Simulate what the sign() function does: add userProject before signing params
+        url.query_pairs_mut()
+            .append_pair("userProject", "my-billing-project");
+        url.query_pairs_mut()
+            .append_pair("X-Goog-Algorithm", "GOOG4-RSA-SHA256")
+            .append_pair("X-Goog-Credential", "test@example.com/20220101/auto/storage/goog4_request")
+            .append_pair("X-Goog-Date", "20220101T000000Z")
+            .append_pair("X-Goog-Expires", "3600")
+            .append_pair("X-Goog-SignedHeaders", "host");
+
+        let canonicalized = GCSAuthorizer::canonicalize_query(&url);
+
+        // Verify userProject is included in the canonicalized query
+        assert!(
+            canonicalized.contains("userProject=my-billing-project"),
+            "userProject should be included in canonicalized query"
+        );
+
+        // Verify alphabetical ordering (userProject comes after X-Goog-* params)
+        let user_project_pos = canonicalized.find("userProject").unwrap();
+        let x_goog_pos = canonicalized.find("X-Goog-Algorithm").unwrap();
+        assert!(
+            user_project_pos > x_goog_pos,
+            "userProject should come after X-Goog-* params (alphabetically sorted)"
         );
     }
 }
